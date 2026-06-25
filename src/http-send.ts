@@ -56,6 +56,13 @@ function resolveOrReply(res: ServerResponse, input: string, db?: ContactsDb): st
   return result.jid;
 }
 
+// REQ-WA-MSGAPI-005 (negative contract): this server is a read/send surface
+// only. It mounts no pairing / pairing-code / device-linking route — any
+// unmatched path is a 404 (see the `/send` fall-through below) — and it never
+// mutates `options.whitelist`, which it only reads via `.has(...)`. The
+// whitelist is owned by config and loaded once at startup (see loadConfig).
+// Regression guards in http-send.test.ts lock in the absence of that behaviour.
+// @implements REQ-WA-MSGAPI-005
 export function startHttpSend(options: HttpSendOptions): Server {
   const token = randomBytes(24).toString('hex');
   writeFileSync(options.tokenFile, token, { mode: 0o600 });

@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { test, describe, it, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -29,6 +29,8 @@ interface Harness {
   base: string;
   token: string;
   db: ContactsDb;
+  whitelist: Set<string>;
+  server: Server;
   close(): Promise<void>;
 }
 
@@ -57,10 +59,11 @@ async function startHarness(opts: {
   if (db && opts.seed) opts.seed(db);
 
   const tokenFile = join(tmpdir(), `wa-http-test-${process.pid}-${tokenSeq++}.token`);
+  const whitelist = new Set(opts.whitelist ?? [WL_A, WL_B]);
   const server: Server = startHttpSend({
     port: 0,
     tokenFile,
-    whitelist: new Set(opts.whitelist ?? [WL_A, WL_B]),
+    whitelist,
     client: opts.client ?? stubClient,
     logger: silentLogger,
     contactsDb: db,
@@ -74,6 +77,8 @@ async function startHarness(opts: {
     base: `http://127.0.0.1:${port}`,
     token,
     db: db as ContactsDb,
+    whitelist,
+    server,
     close: () =>
       new Promise<void>((resolve) => {
         server.close(() => {
@@ -517,4 +522,125 @@ test('POST /send returns 400 when `to` is present but text is missing', async ()
   } finally {
     await h.close();
   }
+});
+
+// REQ-WA-MSGAPI-005 — the server is a read/send surface only. It MUST NOT
+// expose any pairing / pairing-code / device-linking route, MUST NOT leak a
+// pairing code or QR in any response, and MUST NOT mutate the whitelist Set it
+// was handed (the whitelist is owned by config; see loadConfig). These guards
+// lock in the *absence* of that behaviour: any future route added to
+// http-send.ts must keep them green. A3 also re-asserts the inherited
+// REQ-WA-HTTP-001 invariants (401 + loopback bind).
+describe('REQ-WA-MSGAPI-005 — no pairing / no whitelist mutation', () => {
+  // A client stub whose methods all succeed, so every route can be exercised to
+  // a non-error path while we watch the whitelist for mutation.
+  function fullClient(sent: string[]): WhatsAppClient {
+    return {
+      listGroups: async () => [],
+      syncGroups: async () => 0,
+      contactsDbCounts: () => ({ contacts: 0, groups: 0, messages: 0 }),
+      sendMessage: async (jid: string) => {
+        sent.push(jid);
+      },
+    } as unknown as WhatsAppClient;
+  }
+
+  // Paths that would exist if a pairing/linking surface were ever bolted on.
+  const PAIRING_PATHS = ['/pair', '/pairing', '/pairing-code', '/qr', '/link'];
+
+  // A1 — no pairing/linking route is mounted; every verb on every such path is
+  // an authenticated 404, and no response carries a pairing code or QR.
+  it('A1: pairing/linking paths are unrouted (404) and no response leaks a code or QR', async () => {
+    const sent: string[] = [];
+    const h = await startHarness({ client: fullClient(sent) });
+    try {
+      for (const path of PAIRING_PATHS) {
+        const got = await get(h, path);
+        assert.equal(got.status, 404, `GET ${path} must be 404`);
+        assert.equal(got.body.error, 'not found', `GET ${path} body`);
+        assert.equal('pairingCode' in got.body, false, `GET ${path} leaks pairingCode`);
+        assert.equal('qr' in got.body, false, `GET ${path} leaks qr`);
+
+        const posted = await post(h, path, {});
+        assert.equal(posted.status, 404, `POST ${path} must be 404`);
+        assert.equal(posted.body.error, 'not found', `POST ${path} body`);
+        assert.equal('pairingCode' in posted.body, false, `POST ${path} leaks pairingCode`);
+        assert.equal('qr' in posted.body, false, `POST ${path} leaks qr`);
+      }
+
+      // No *successful* route leaks a pairing code or QR field either.
+      const ok: ResponseBody[] = [
+        (await get(h, '/groups')).body,
+        (await get(h, '/db/stats')).body,
+        (await get(h, '/messages')).body,
+        (await post(h, '/send', { to: WL_A, text: 'hi' })).body,
+      ];
+      for (const body of ok) {
+        assert.equal('pairingCode' in body, false, 'successful body leaks pairingCode');
+        assert.equal('qr' in body, false, 'successful body leaks qr');
+      }
+    } finally {
+      await h.close();
+    }
+  });
+
+  // A2 — exercising every route never mutates the whitelist Set. We spy on the
+  // mutators (add/delete/clear) and snapshot size+contents around each call.
+  it('A2: no route mutates the whitelist Set', async () => {
+    const sent: string[] = [];
+    const h = await startHarness({ client: fullClient(sent), whitelist: [WL_A, WL_B] });
+    const addSpy = mock.method(h.whitelist, 'add');
+    const deleteSpy = mock.method(h.whitelist, 'delete');
+    const clearSpy = mock.method(h.whitelist, 'clear');
+    try {
+      const before = { size: h.whitelist.size, items: [...h.whitelist].sort() };
+
+      const exercises: Array<() => Promise<unknown>> = [
+        () => get(h, '/groups'),
+        () => post(h, '/sync/groups', {}),
+        () => get(h, '/db/stats'),
+        () => get(h, '/messages'),
+        () => get(h, `/messages?conversation=${encodeURIComponent(WL_A)}`),
+        () => get(h, '/dedup/check?id=abc'),
+        () => post(h, '/dedup/mark', { id: 'abc', source: 'test' }),
+        () => post(h, '/send', { to: WL_A, text: 'hi' }),
+        // A non-whitelisted target hits the .has() gate but must still not mutate.
+        () => post(h, '/send', { to: NON_WL, text: 'hi' }),
+      ];
+
+      for (const exercise of exercises) {
+        await exercise();
+        assert.equal(h.whitelist.size, before.size, 'whitelist size changed');
+        assert.deepEqual([...h.whitelist].sort(), before.items, 'whitelist contents changed');
+      }
+
+      assert.equal(addSpy.mock.callCount(), 0, 'whitelist.add was called');
+      assert.equal(deleteSpy.mock.callCount(), 0, 'whitelist.delete was called');
+      assert.equal(clearSpy.mock.callCount(), 0, 'whitelist.clear was called');
+    } finally {
+      mock.restoreAll();
+      await h.close();
+    }
+  });
+
+  // A3 (inherited REQ-WA-HTTP-001) — unauthenticated requests are rejected and
+  // the server binds to the loopback interface only. The 401 case for /messages
+  // is already covered above; this re-asserts it for /send and confirms the bind.
+  it('A3: unauthenticated request is 401 and the server binds to 127.0.0.1', async () => {
+    const h = await startHarness();
+    try {
+      const res = await fetch(`${h.base}/send`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ to: WL_A, text: 'hi' }),
+      });
+      assert.equal(res.status, 401);
+      assert.equal((await res.json()).error, 'unauthorized');
+
+      const addr = h.server.address() as AddressInfo;
+      assert.equal(addr.address, '127.0.0.1', 'server must bind to the loopback interface only');
+    } finally {
+      await h.close();
+    }
+  });
 });

@@ -37,6 +37,11 @@ export interface AppConfig {
   database?: DatabaseConfig;
 }
 
+// REQ-WA-MSGAPI-005: this is the sole entry point for the conversations
+// whitelist — loaded once from WHATSAPP_CONFIG at startup. The HTTP surface
+// (startHttpSend) only reads the resulting Set and never mutates it, so there
+// is no runtime pairing/whitelist-mutation path.
+// @implements REQ-WA-MSGAPI-005
 export function loadConfig(): AppConfig {
   const configPath = process.env.WHATSAPP_CONFIG;
   if (!configPath) {
