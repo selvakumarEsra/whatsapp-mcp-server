@@ -1,0 +1,28 @@
+{
+  "authDir": "./config/auth",
+  "conversations": {
+    "15551234567@s.whatsapp.net": { "type": "dm", "label": "Alice" },
+    "120363000000000000@g.us": { "type": "group", "label": "Team" }
+  },
+  "contacts": {
+    "15551234567": "Alice"
+  },
+  "media": {
+    "enabled": true,
+    "baseDir": "./media",
+    "sendRoot": "./media"
+  },
+  "logging": {
+    "level": "info",
+    "file": "./logs/whatsapp.log"
+  },
+  "http": {
+    "port": 8788,
+    "tokenFile": "./config/http-token"
+  },
+  "database": {
+    "file": "./config/contacts.db",
+    "groupSyncIntervalHours": 24,
+    "messageRetentionHours": 168
+  }
+}

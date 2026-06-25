@@ -1,0 +1,27 @@
+# Containerized headless API deployment.
+#
+# IMPORTANT: the HTTP API binds 127.0.0.1 inside the container (a hard invariant,
+# REQ-WA-HTTP-001). That means a host-published port (`ports:`) will NOT reach it.
+# Two ways to actually use the API:
+#   1. Linux: uncomment `network_mode: host` so the container's loopback IS the
+#      host loopback — then curl http://127.0.0.1:8788 from the host works.
+#   2. Any OS: `docker compose exec whatsapp sh -c 'curl ... 127.0.0.1:8788 ...'`
+#      (run the client inside the container).
+#
+# First-run pairing (interactive):
+#   docker compose run --rm whatsapp node dist/index.js
+#   then read the QR:  cat config/whatsapp.log.qrcode.txt  (host-side, via the volume)
+#   adjust logging.file in config so the qr lands under ./config if you prefer.
+
+services:
+  whatsapp:
+    build: .
+    image: whatsapp-mcp:latest
+    restart: unless-stopped
+    # network_mode: host        # <-- Linux only; enables host access to the loopback API
+    volumes:
+      - ./config:/app/config
+      - ./media:/app/media
+      - ./logs:/app/logs
+    environment:
+      WHATSAPP_CONFIG: /app/config/config.json
