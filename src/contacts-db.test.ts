@@ -115,6 +115,35 @@ test('pruneMessages removes only rows past retention; survivors keep cursors', (
   }
 });
 
+test('findGroupsBySubject matches exactly and case-insensitively, empty on miss', () => {
+  const db = newDb();
+  try {
+    db.upsertGroups([
+      { jid: 'g1@g.us', subject: 'Weekend Hikers' },
+      { jid: 'g2@g.us', subject: 'Family' },
+    ]);
+    assert.deepEqual(db.findGroupsBySubject('Weekend Hikers'), ['g1@g.us']);
+    assert.deepEqual(db.findGroupsBySubject('weekend hikers'), ['g1@g.us'], 'COLLATE NOCASE');
+    assert.deepEqual(db.findGroupsBySubject('No Such Group'), []);
+  } finally {
+    db.close();
+  }
+});
+
+test('findGroupsBySubject returns every JID when a subject is shared', () => {
+  const db = newDb();
+  try {
+    db.upsertGroups([
+      { jid: 'g2@g.us', subject: 'Lunch' },
+      { jid: 'g1@g.us', subject: 'Lunch' },
+    ]);
+    // ORDER BY jid keeps the result deterministic for ambiguity reporting.
+    assert.deepEqual(db.findGroupsBySubject('Lunch'), ['g1@g.us', 'g2@g.us']);
+  } finally {
+    db.close();
+  }
+});
+
 test('persistMessage is a no-op when no contactsDb is configured', () => {
   const entry: WhitelistEntry = { type: 'dm', label: 'Alice' };
   const options = {

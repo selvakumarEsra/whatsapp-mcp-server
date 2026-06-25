@@ -4,6 +4,7 @@ import { randomBytes } from 'crypto';
 import pino from 'pino';
 import { WhatsAppClient } from './whatsapp.js';
 import { ContactsDb } from './contacts-db.js';
+import { resolveConversationTarget } from './conversation-resolver.js';
 
 export interface HttpSendOptions {
   port: number;
@@ -35,6 +36,23 @@ function reply(res: ServerResponse, status: number, payload: object): void {
   res.statusCode = status;
   res.setHeader('content-type', 'application/json');
   res.end(JSON.stringify(payload));
+}
+
+// Resolve a caller-supplied conversation target to a JID (REQ-WA-MSGAPI-004).
+// Returns the resolved JID, or sends the error response and returns null.
+// Whitelist enforcement is the caller's job — resolution does not whitelist.
+// @implements REQ-WA-MSGAPI-004
+function resolveOrReply(res: ServerResponse, input: string, db?: ContactsDb): string | null {
+  const result = resolveConversationTarget(input, db);
+  if (result.kind === 'not_found') {
+    reply(res, 404, { error: 'conversation not found' });
+    return null;
+  }
+  if (result.kind === 'ambiguous') {
+    reply(res, 409, { error: 'subject matches multiple groups', candidates: result.candidates });
+    return null;
+  }
+  return result.jid;
 }
 
 export function startHttpSend(options: HttpSendOptions): Server {
@@ -92,8 +110,20 @@ export function startHttpSend(options: HttpSendOptions): Server {
       const url = new URL(req.url, 'http://localhost');
       const afterParam = url.searchParams.get('after');
       const limitParam = url.searchParams.get('limit');
-      // Treated as a raw JID key for now; phone/group-name resolution is REQ-WA-MSGAPI-004.
-      const conversation = url.searchParams.get('conversation') ?? undefined;
+
+      // Resolve phone/subject/JID targets to a JID (REQ-WA-MSGAPI-004), then
+      // enforce the whitelist at the endpoint before reading the conversation.
+      let conversation: string | undefined;
+      const conversationParam = url.searchParams.get('conversation');
+      if (conversationParam !== null) {
+        const jid = resolveOrReply(res, conversationParam, options.contactsDb);
+        if (jid === null) return;
+        if (!options.whitelist.has(jid)) {
+          reply(res, 403, { error: `conversation ${jid} is not whitelisted` });
+          return;
+        }
+        conversation = jid;
+      }
 
       let afterCursor: number | undefined;
       if (afterParam !== null) {
@@ -183,17 +213,20 @@ export function startHttpSend(options: HttpSendOptions): Server {
       reply(res, 400, { error: 'conversation and text are required strings' });
       return;
     }
-    if (!options.whitelist.has(conversation)) {
-      reply(res, 403, { error: `conversation ${conversation} is not whitelisted` });
+    // Resolve phone/subject/JID to a JID (REQ-WA-MSGAPI-004), then whitelist it.
+    const jid = resolveOrReply(res, conversation, options.contactsDb);
+    if (jid === null) return;
+    if (!options.whitelist.has(jid)) {
+      reply(res, 403, { error: `conversation ${jid} is not whitelisted` });
       return;
     }
 
     try {
-      await options.client.sendMessage(conversation, text, imageBase64, imageMimeType, replyToMessageId);
-      options.logger.info({ jid: conversation, preview: text.slice(0, 80) }, 'HTTP send delivered');
+      await options.client.sendMessage(jid, text, imageBase64, imageMimeType, replyToMessageId);
+      options.logger.info({ jid, preview: text.slice(0, 80) }, 'HTTP send delivered');
       reply(res, 200, { status: 'sent' });
     } catch (err) {
-      options.logger.error({ err, jid: conversation }, 'HTTP send failed');
+      options.logger.error({ err, jid }, 'HTTP send failed');
       reply(res, 500, { error: err instanceof Error ? err.message : String(err) });
     }
   });

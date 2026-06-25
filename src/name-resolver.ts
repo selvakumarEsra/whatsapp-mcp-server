@@ -1,4 +1,5 @@
 import pino from 'pino';
+import { canonicalJid } from './conversation-resolver.js';
 
 interface ContactIndex {
   byJid: Map<string, string>;
@@ -129,9 +130,6 @@ export class NameResolver {
   }
 
   private canonicalJid(raw: string): string {
-    const text = raw.trim().toLowerCase();
-    const [localAndDevice, domain] = text.split('@', 2);
-    const local = localAndDevice?.split(':', 1)[0] || '';
-    return domain ? `${local}@${domain}` : local;
+    return canonicalJid(raw);
   }
 }

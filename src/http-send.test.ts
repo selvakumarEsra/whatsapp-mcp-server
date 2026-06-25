@@ -14,12 +14,14 @@ import type { WhatsAppClient } from './whatsapp.js';
 const silentLogger = pino({ level: 'silent' });
 
 // The /messages route never touches the WhatsApp client; a bare stub satisfies
-// the type without a live socket.
+// the type without a live socket. /send tests pass their own recording stub.
 const stubClient = {} as unknown as WhatsAppClient;
 
-const WL_A = 'A@s.whatsapp.net';
-const WL_B = 'B@s.whatsapp.net';
-const NON_WL = 'Z@s.whatsapp.net';
+// Realistic WhatsApp JIDs are lowercase (numeric local part, lowercase domain);
+// resolution canonicalises @-inputs, so fixtures must already be canonical.
+const WL_A = 'a@s.whatsapp.net';
+const WL_B = 'b@s.whatsapp.net';
+const NON_WL = 'z@s.whatsapp.net';
 
 let tokenSeq = 0;
 
@@ -48,6 +50,7 @@ async function startHarness(opts: {
   whitelist?: string[];
   withDb?: boolean;
   seed?: (db: ContactsDb) => void;
+  client?: WhatsAppClient;
 } = {}): Promise<Harness> {
   const withDb = opts.withDb ?? true;
   const db = withDb ? new ContactsDb(':memory:', silentLogger) : undefined;
@@ -58,7 +61,7 @@ async function startHarness(opts: {
     port: 0,
     tokenFile,
     whitelist: new Set(opts.whitelist ?? [WL_A, WL_B]),
-    client: stubClient,
+    client: opts.client ?? stubClient,
     logger: silentLogger,
     contactsDb: db,
   });
@@ -81,15 +84,46 @@ async function startHarness(opts: {
   };
 }
 
+interface ResponseBody {
+  messages?: StoredMessage[];
+  nextCursor?: number | null;
+  error?: string;
+  candidates?: string[];
+  needsReview?: unknown;
+  status?: string;
+}
+
 async function get(
   h: Harness,
   path: string,
   withToken = true,
-): Promise<{ status: number; body: { messages?: StoredMessage[]; nextCursor?: number | null; error?: string } }> {
+): Promise<{ status: number; body: ResponseBody }> {
   const res = await fetch(`${h.base}${path}`, {
     headers: withToken ? { authorization: `Bearer ${h.token}` } : {},
   });
   return { status: res.status, body: await res.json() };
+}
+
+async function post(
+  h: Harness,
+  path: string,
+  payload: object,
+): Promise<{ status: number; body: ResponseBody }> {
+  const res = await fetch(`${h.base}${path}`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${h.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return { status: res.status, body: await res.json() };
+}
+
+// A /send client stub that records the JID each call was routed to.
+function recordingClient(sent: string[]): WhatsAppClient {
+  return {
+    sendMessage: async (jid: string) => {
+      sent.push(jid);
+    },
+  } as unknown as WhatsAppClient;
 }
 
 test('GET /messages returns whitelisted messages ascending with largest cursor as nextCursor', async () => {
@@ -227,11 +261,123 @@ test('only whitelisted conversations are returned', async () => {
     const poll = await get(h, '/messages');
     assert.deepEqual(poll.body.messages!.map((m) => m.conversation), [WL_A]);
 
-    // Directly requesting a non-whitelisted conversation yields nothing.
+    // Directly requesting a non-whitelisted conversation is rejected at the
+    // endpoint (REQ-WA-MSGAPI-004): the JID resolves, but the whitelist gate
+    // returns 403 rather than silently echoing an empty result.
     const direct = await get(h, `/messages?conversation=${encodeURIComponent(NON_WL)}`);
-    assert.equal(direct.status, 200);
-    assert.equal(direct.body.messages!.length, 0);
-    assert.equal(direct.body.nextCursor, null);
+    assert.equal(direct.status, 403);
+    assert.match(direct.body.error!, /not whitelisted/);
+  } finally {
+    await h.close();
+  }
+});
+
+const GROUP_JID = 'g1@g.us';
+
+test('GET /messages?conversation=<subject> resolves the subject to its group JID', async () => {
+  const h = await startHarness({
+    whitelist: [GROUP_JID],
+    seed: (db) => {
+      db.upsertGroups([{ jid: GROUP_JID, subject: 'Team Chat' }]);
+      db.insertMessage(
+        record({ conversation: GROUP_JID, messageId: 'g1m1', conversationLabel: 'Team Chat', senderJid: GROUP_JID, isGroup: true }),
+        168,
+      );
+    },
+  });
+  try {
+    const { status, body } = await get(h, `/messages?conversation=${encodeURIComponent('Team Chat')}`);
+    assert.equal(status, 200);
+    assert.deepEqual(body.messages!.map((m) => m.messageId), ['g1m1']);
+  } finally {
+    await h.close();
+  }
+});
+
+test('GET /messages?conversation=<unknown subject> returns 404', async () => {
+  const h = await startHarness();
+  try {
+    const { status, body } = await get(h, `/messages?conversation=${encodeURIComponent('No Such Group')}`);
+    assert.equal(status, 404);
+    assert.match(body.error!, /not found/);
+  } finally {
+    await h.close();
+  }
+});
+
+test('GET /messages?conversation=<ambiguous subject> returns 409 with candidates and no needsReview', async () => {
+  const h = await startHarness({
+    whitelist: ['g1@g.us', 'g2@g.us'],
+    seed: (db) =>
+      db.upsertGroups([
+        { jid: 'g1@g.us', subject: 'Lunch' },
+        { jid: 'g2@g.us', subject: 'Lunch' },
+      ]),
+  });
+  try {
+    const { status, body } = await get(h, `/messages?conversation=${encodeURIComponent('Lunch')}`);
+    assert.equal(status, 409);
+    assert.deepEqual(body.candidates, ['g1@g.us', 'g2@g.us']);
+    assert.equal(body.needsReview, undefined, 'needsReview is not part of the API contract');
+  } finally {
+    await h.close();
+  }
+});
+
+test('POST /send resolves a group subject to its JID before sending', async () => {
+  const sent: string[] = [];
+  const h = await startHarness({
+    client: recordingClient(sent),
+    whitelist: [GROUP_JID],
+    seed: (db) => db.upsertGroups([{ jid: GROUP_JID, subject: 'Team Chat' }]),
+  });
+  try {
+    const { status, body } = await post(h, '/send', { conversation: 'Team Chat', text: 'hi' });
+    assert.equal(status, 200);
+    assert.equal(body.status, 'sent');
+    assert.deepEqual(sent, [GROUP_JID]);
+  } finally {
+    await h.close();
+  }
+});
+
+test('POST /send resolves a bare phone number to an s.whatsapp.net JID', async () => {
+  const sent: string[] = [];
+  const phoneJid = '15551234567@s.whatsapp.net';
+  const h = await startHarness({
+    client: recordingClient(sent),
+    whitelist: [phoneJid],
+  });
+  try {
+    const { status } = await post(h, '/send', { conversation: '+15551234567', text: 'hi' });
+    assert.equal(status, 200);
+    assert.deepEqual(sent, [phoneJid]);
+  } finally {
+    await h.close();
+  }
+});
+
+test('POST /send returns 404 for an unknown subject', async () => {
+  const sent: string[] = [];
+  const h = await startHarness({ client: recordingClient(sent) });
+  try {
+    const { status, body } = await post(h, '/send', { conversation: 'No Such Group', text: 'hi' });
+    assert.equal(status, 404);
+    assert.match(body.error!, /not found/);
+    assert.deepEqual(sent, [], 'nothing is sent when resolution fails');
+  } finally {
+    await h.close();
+  }
+});
+
+test('POST /send returns 403 when the resolved JID is not whitelisted', async () => {
+  const sent: string[] = [];
+  const h = await startHarness({ client: recordingClient(sent), whitelist: [WL_A] });
+  try {
+    const { status, body } = await post(h, '/send', { conversation: WL_B, text: 'hi' });
+    assert.equal(status, 403);
+    assert.match(body.error!, /not whitelisted/);
+    assert.deepEqual(sent, [], 'nothing is sent for a non-whitelisted JID');
   } finally {
     await h.close();
   }

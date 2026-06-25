@@ -48,6 +48,7 @@ export class ContactsDb {
   private upsertGroupStmt: StatementSync;
   private countContactsStmt: StatementSync;
   private countGroupsStmt: StatementSync;
+  private findGroupsBySubjectStmt: StatementSync;
   private getMetaStmt: StatementSync;
   private setMetaStmt: StatementSync;
   private wasForwardedStmt: StatementSync;
@@ -132,6 +133,10 @@ export class ContactsDb {
 
     this.countContactsStmt = this.db.prepare(`SELECT COUNT(*) AS n FROM contacts`);
     this.countGroupsStmt = this.db.prepare(`SELECT COUNT(*) AS n FROM groups`);
+    // Case-insensitive subject lookup for conversation targeting (REQ-WA-MSGAPI-004.A3).
+    this.findGroupsBySubjectStmt = this.db.prepare(
+      `SELECT jid FROM groups WHERE subject = ? COLLATE NOCASE ORDER BY jid`,
+    );
     this.getMetaStmt = this.db.prepare(`SELECT value FROM sync_state WHERE key = ?`);
     this.setMetaStmt = this.db.prepare(`
       INSERT INTO sync_state (key, value) VALUES (?, ?)
@@ -317,6 +322,14 @@ export class ContactsDb {
 
   countGroups(): number {
     return (this.countGroupsStmt.get() as { n: number }).n;
+  }
+
+  // Return every group JID whose subject matches case-insensitively
+  // (REQ-WA-MSGAPI-004): 0 → not found, 1 → resolve, ≥2 → ambiguous.
+  // @implements REQ-WA-MSGAPI-004
+  findGroupsBySubject(subject: string): string[] {
+    const rows = this.findGroupsBySubjectStmt.all(subject) as Array<{ jid: string }>;
+    return rows.map((r) => r.jid);
   }
 
   getMeta(key: string): string | undefined {
