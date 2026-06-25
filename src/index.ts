@@ -13,8 +13,9 @@ process.chdir(projectRoot);
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { loadConfig } from './config.js';
+import { loadConfig, AppConfig } from './config.js';
 import { createLogger } from './logger.js';
+import type { Logger } from 'pino';
 import { WhatsAppClient, FormattedMessage } from './whatsapp.js';
 import { AttentionManager } from './attention.js';
 import { ContactsDb } from './contacts-db.js';
@@ -22,8 +23,34 @@ import { startHttpSend } from './http-send.js';
 import { existsSync, unlinkSync, writeFileSync, readFileSync } from 'fs';
 import qrcode from 'qrcode-terminal';
 
-const config = loadConfig();
-const logger = createLogger(config.logging.level, config.logging.file);
+// REQ-WA-STARTUP-001: top-level init runs during module evaluation, before
+// main()'s .catch. A config-load throw here would otherwise escape as a raw
+// unhandled-exception stack. failStartup funnels every startup failure through
+// the controlled stderr-only path. `logger` is forward-declared so the helper
+// can best-effort log even when it fails before logger construction.
+let logger!: Logger;
+
+// @implements REQ-WA-STARTUP-001
+function failStartup(error: unknown): never {
+  // Message only (not .stack) so the primary output is a single line, and
+  // stderr only — stdout is reserved for the MCP stdio transport.
+  const message = error instanceof Error ? error.message : String(error);
+  process.stderr.write(`whatsapp-mcp failed to start: ${message}\n`);
+  try {
+    logger?.error({ err: error }, 'Failed to start');
+  } catch {
+    // logger may not be initialised yet; logging here is best-effort.
+  }
+  process.exit(1);
+}
+
+let config: AppConfig;
+try {
+  config = loadConfig();
+} catch (error) {
+  failStartup(error);
+}
+logger = createLogger(config.logging.level, config.logging.file);
 const whitelist = new Map(
   Object.entries(config.conversations),
 );
@@ -356,13 +383,4 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  const message = error instanceof Error ? (error.stack ?? error.message) : String(error);
-  process.stderr.write(`whatsapp-mcp failed to start: ${message}\n`);
-  try {
-    logger.error('Failed to start: %o', error);
-  } catch {
-    // logger may not be initialised yet
-  }
-  process.exit(1);
-});
+main().catch(failStartup);

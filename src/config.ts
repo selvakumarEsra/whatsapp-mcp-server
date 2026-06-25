@@ -42,11 +42,26 @@ export interface AppConfig {
 // (startHttpSend) only reads the resulting Set and never mutates it, so there
 // is no runtime pairing/whitelist-mutation path.
 // @implements REQ-WA-MSGAPI-005
+// @implements REQ-WA-STARTUP-001
 export function loadConfig(): AppConfig {
   const configPath = process.env.WHATSAPP_CONFIG;
   if (!configPath) {
     throw new Error('WHATSAPP_CONFIG env var is not set');
   }
 
-  return JSON.parse(readFileSync(configPath, 'utf-8'));
+  // Surface read/parse failures as single-line, human-readable Errors rather
+  // than a raw ENOENT/SyntaxError, so the startup failure path (failStartup)
+  // can report a clean reason. Field-level validation is out of scope.
+  let raw: string;
+  try {
+    raw = readFileSync(configPath, 'utf-8');
+  } catch (e) {
+    throw new Error(`cannot read config file '${configPath}': ${e instanceof Error ? e.message : String(e)}`);
+  }
+
+  try {
+    return JSON.parse(raw);
+  } catch (e) {
+    throw new Error(`invalid JSON in config file '${configPath}': ${e instanceof Error ? e.message : String(e)}`);
+  }
 }
