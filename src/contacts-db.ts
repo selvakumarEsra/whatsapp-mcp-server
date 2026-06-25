@@ -18,6 +18,29 @@ export interface GroupRecord {
   size?: number;
 }
 
+export interface MessageRecord {
+  conversation: string;
+  conversationLabel: string;
+  messageId: string;
+  senderJid: string;
+  senderName?: string;
+  content: string;
+  timestamp: number;
+  isGroup: boolean;
+}
+
+export interface StoredMessage {
+  cursor: number;
+  conversation: string;
+  conversationLabel: string;
+  messageId: string;
+  senderJid: string;
+  senderName?: string;
+  content: string;
+  timestamp: number;
+  isGroup: boolean;
+}
+
 export class ContactsDb {
   private db: DatabaseSync;
   private logger: pino.Logger;
@@ -29,6 +52,11 @@ export class ContactsDb {
   private setMetaStmt: StatementSync;
   private wasForwardedStmt: StatementSync;
   private markForwardedStmt: StatementSync;
+  private insertMessageStmt: StatementSync;
+  private pruneMessagesStmt: StatementSync;
+  private getMessagesStmt: StatementSync;
+  private getMessagesAfterStmt: StatementSync;
+  private countMessagesStmt: StatementSync;
 
   constructor(file: string, logger: pino.Logger) {
     this.logger = logger;
@@ -62,6 +90,21 @@ export class ContactsDb {
         sent_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_forwarded_sent_at ON forwarded_messages(sent_at);
+      CREATE TABLE IF NOT EXISTS messages (
+        cursor INTEGER PRIMARY KEY AUTOINCREMENT,
+        conversation TEXT NOT NULL,
+        conversation_label TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        sender_jid TEXT NOT NULL,
+        sender_name TEXT,
+        content TEXT NOT NULL,
+        timestamp INTEGER NOT NULL,
+        is_group INTEGER NOT NULL,
+        inserted_at INTEGER NOT NULL,
+        UNIQUE(conversation, message_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_messages_conv_cursor ON messages(conversation, cursor);
+      CREATE INDEX IF NOT EXISTS idx_messages_inserted_at ON messages(inserted_at);
     `);
 
     this.upsertContactStmt = this.db.prepare(`
@@ -98,6 +141,33 @@ export class ContactsDb {
       INSERT INTO forwarded_messages (message_id, source, sent_at) VALUES (?, ?, ?)
       ON CONFLICT(message_id) DO NOTHING
     `);
+
+    this.insertMessageStmt = this.db.prepare(`
+      INSERT INTO messages (
+        conversation, conversation_label, message_id, sender_jid,
+        sender_name, content, timestamp, is_group, inserted_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(conversation, message_id) DO NOTHING
+    `);
+    this.pruneMessagesStmt = this.db.prepare(`DELETE FROM messages WHERE inserted_at < ?`);
+    this.getMessagesStmt = this.db.prepare(`
+      SELECT cursor, conversation, conversation_label, message_id, sender_jid,
+             sender_name, content, timestamp, is_group
+      FROM messages
+      WHERE conversation = ?
+      ORDER BY cursor
+      LIMIT ?
+    `);
+    this.getMessagesAfterStmt = this.db.prepare(`
+      SELECT cursor, conversation, conversation_label, message_id, sender_jid,
+             sender_name, content, timestamp, is_group
+      FROM messages
+      WHERE conversation = ? AND cursor > ?
+      ORDER BY cursor
+      LIMIT ?
+    `);
+    this.countMessagesStmt = this.db.prepare(`SELECT COUNT(*) AS n FROM messages`);
   }
 
   wasForwarded(messageId: string): boolean {
@@ -108,6 +178,55 @@ export class ContactsDb {
     const result = this.markForwardedStmt.run(messageId, source, Date.now());
     const changes = typeof result.changes === 'bigint' ? Number(result.changes) : result.changes;
     return changes > 0;
+  }
+
+  insertMessage(rec: MessageRecord, retentionHours: number): boolean {
+    const result = this.insertMessageStmt.run(
+      rec.conversation,
+      rec.conversationLabel,
+      rec.messageId,
+      rec.senderJid,
+      rec.senderName ?? null,
+      rec.content,
+      rec.timestamp,
+      rec.isGroup ? 1 : 0,
+      Date.now(),
+    );
+    const changes = typeof result.changes === 'bigint' ? Number(result.changes) : result.changes;
+    if (changes > 0) {
+      // Opportunistic prune on successful insert; throttled to write events.
+      this.pruneMessages(retentionHours);
+      return true;
+    }
+    return false;
+  }
+
+  pruneMessages(retentionHours: number): number {
+    const cutoff = Date.now() - retentionHours * 60 * 60 * 1000;
+    const result = this.pruneMessagesStmt.run(cutoff);
+    const changes = typeof result.changes === 'bigint' ? Number(result.changes) : result.changes;
+    return changes;
+  }
+
+  getMessages(conversation: string, afterCursor: number | undefined, limit: number): StoredMessage[] {
+    const rows = afterCursor === undefined
+      ? this.getMessagesStmt.all(conversation, limit)
+      : this.getMessagesAfterStmt.all(conversation, afterCursor, limit);
+    return (rows as Array<Record<string, unknown>>).map((r) => ({
+      cursor: Number(r.cursor),
+      conversation: r.conversation as string,
+      conversationLabel: r.conversation_label as string,
+      messageId: r.message_id as string,
+      senderJid: r.sender_jid as string,
+      senderName: (r.sender_name as string | null) ?? undefined,
+      content: r.content as string,
+      timestamp: Number(r.timestamp),
+      isGroup: Number(r.is_group) === 1,
+    }));
+  }
+
+  countMessages(): number {
+    return (this.countMessagesStmt.get() as { n: number }).n;
   }
 
   upsertContacts(records: ContactRecord[]): number {

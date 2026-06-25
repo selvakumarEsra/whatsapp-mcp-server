@@ -24,6 +24,7 @@ export interface HttpSendConfig {
 export interface DatabaseConfig {
   file: string;
   groupSyncIntervalHours?: number;
+  messageRetentionHours?: number;
 }
 
 export interface AppConfig {
