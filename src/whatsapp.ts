@@ -14,7 +14,7 @@ import pino from 'pino';
 import { saveMedia, SavedMedia } from './media.js';
 import { WhitelistEntry } from './config.js';
 import { NameResolver } from './name-resolver.js';
-import { ContactsDb } from './contacts-db.js';
+import { ContactsDb, MessageRecord } from './contacts-db.js';
 
 const VERSION = '0.2.0';
 const MESSAGE_REFERENCE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -93,6 +93,7 @@ export interface WhatsAppClientOptions {
   onStatus: (status: string) => void;
   logger: pino.Logger;
   contactsDb?: ContactsDb;
+  messageRetentionHours?: number;
 }
 
 export class WhatsAppClient {
@@ -338,12 +339,33 @@ export class WhatsAppClient {
     };
 
     this.rememberMessage(formatted, msg);
+    this.persistMessage(formatted, entry);
 
     if (isGroup) {
       this.bufferLookbehind(remoteJid, formatted);
     }
 
     return formatted;
+  }
+
+  private persistMessage(formatted: FormattedMessage, entry: WhitelistEntry): void {
+    const db = this.options.contactsDb;
+    if (!db) return;
+    const rec: MessageRecord = {
+      conversation: formatted.jid,
+      conversationLabel: entry.label,
+      messageId: formatted.messageId,
+      senderJid: formatted.senderJid,
+      senderName: formatted.senderName,
+      content: formatted.content,
+      timestamp: formatted.timestamp.getTime(),
+      isGroup: formatted.isGroup,
+    };
+    try {
+      db.insertMessage(rec, this.options.messageRetentionHours ?? 168);
+    } catch (err) {
+      this.options.logger.error({ err }, 'persistMessage failed');
+    }
   }
 
   getLookbehind(groupJid: string, excludeMessageId?: string): FormattedMessage[] {

@@ -104,6 +104,7 @@ const wa = new WhatsAppClient({
   contacts: config.contacts || {},
   logger,
   contactsDb,
+  messageRetentionHours: config.database?.messageRetentionHours ?? 168,
   onMessage: (msg: FormattedMessage) => {
     logger.debug(
       { jid: msg.jid, sender: msg.senderName, contentPreview: msg.content.slice(0, 80) },
@@ -338,11 +339,20 @@ async function main() {
   if (config.database) {
     const intervalHours = config.database.groupSyncIntervalHours ?? 24;
     const intervalMs = intervalHours * 60 * 60 * 1000;
+    const retentionHours = config.database.messageRetentionHours ?? 168;
     groupSyncTimer = setInterval(() => {
       wa.syncGroups().catch((err) => logger.error({ err }, 'scheduled group sync failed'));
+      if (contactsDb) {
+        try {
+          const pruned = contactsDb.pruneMessages(retentionHours);
+          if (pruned > 0) logger.info({ pruned }, 'scheduled message prune completed');
+        } catch (err) {
+          logger.error({ err }, 'scheduled message prune failed');
+        }
+      }
     }, intervalMs);
     groupSyncTimer.unref();
-    logger.info({ intervalHours }, 'scheduled daily group sync');
+    logger.info({ intervalHours, retentionHours }, 'scheduled daily group sync and message prune');
   }
 }
 

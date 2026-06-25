@@ -18,6 +18,29 @@ export interface GroupRecord {
   size?: number;
 }
 
+export interface MessageRecord {
+  conversation: string;
+  conversationLabel: string;
+  messageId: string;
+  senderJid: string;
+  senderName?: string;
+  content: string;
+  timestamp: number;
+  isGroup: boolean;
+}
+
+export interface StoredMessage {
+  cursor: number;
+  conversation: string;
+  conversationLabel: string;
+  messageId: string;
+  senderJid: string;
+  senderName?: string;
+  content: string;
+  timestamp: number;
+  isGroup: boolean;
+}
+
 export class ContactsDb {
   private db: DatabaseSync;
   private logger: pino.Logger;
@@ -25,10 +48,18 @@ export class ContactsDb {
   private upsertGroupStmt: StatementSync;
   private countContactsStmt: StatementSync;
   private countGroupsStmt: StatementSync;
+  private findGroupsBySubjectStmt: StatementSync;
   private getMetaStmt: StatementSync;
   private setMetaStmt: StatementSync;
   private wasForwardedStmt: StatementSync;
   private markForwardedStmt: StatementSync;
+  private insertMessageStmt: StatementSync;
+  private pruneMessagesStmt: StatementSync;
+  private getMessagesStmt: StatementSync;
+  private getMessagesAfterStmt: StatementSync;
+  private getAllMessagesStmt: StatementSync;
+  private getAllMessagesAfterStmt: StatementSync;
+  private countMessagesStmt: StatementSync;
 
   constructor(file: string, logger: pino.Logger) {
     this.logger = logger;
@@ -62,6 +93,21 @@ export class ContactsDb {
         sent_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_forwarded_sent_at ON forwarded_messages(sent_at);
+      CREATE TABLE IF NOT EXISTS messages (
+        cursor INTEGER PRIMARY KEY AUTOINCREMENT,
+        conversation TEXT NOT NULL,
+        conversation_label TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        sender_jid TEXT NOT NULL,
+        sender_name TEXT,
+        content TEXT NOT NULL,
+        timestamp INTEGER NOT NULL,
+        is_group INTEGER NOT NULL,
+        inserted_at INTEGER NOT NULL,
+        UNIQUE(conversation, message_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_messages_conv_cursor ON messages(conversation, cursor);
+      CREATE INDEX IF NOT EXISTS idx_messages_inserted_at ON messages(inserted_at);
     `);
 
     this.upsertContactStmt = this.db.prepare(`
@@ -87,6 +133,10 @@ export class ContactsDb {
 
     this.countContactsStmt = this.db.prepare(`SELECT COUNT(*) AS n FROM contacts`);
     this.countGroupsStmt = this.db.prepare(`SELECT COUNT(*) AS n FROM groups`);
+    // Case-insensitive subject lookup for conversation targeting (REQ-WA-MSGAPI-004.A3).
+    this.findGroupsBySubjectStmt = this.db.prepare(
+      `SELECT jid FROM groups WHERE subject = ? COLLATE NOCASE ORDER BY jid`,
+    );
     this.getMetaStmt = this.db.prepare(`SELECT value FROM sync_state WHERE key = ?`);
     this.setMetaStmt = this.db.prepare(`
       INSERT INTO sync_state (key, value) VALUES (?, ?)
@@ -98,6 +148,48 @@ export class ContactsDb {
       INSERT INTO forwarded_messages (message_id, source, sent_at) VALUES (?, ?, ?)
       ON CONFLICT(message_id) DO NOTHING
     `);
+
+    this.insertMessageStmt = this.db.prepare(`
+      INSERT INTO messages (
+        conversation, conversation_label, message_id, sender_jid,
+        sender_name, content, timestamp, is_group, inserted_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(conversation, message_id) DO NOTHING
+    `);
+    this.pruneMessagesStmt = this.db.prepare(`DELETE FROM messages WHERE inserted_at < ?`);
+    this.getMessagesStmt = this.db.prepare(`
+      SELECT cursor, conversation, conversation_label, message_id, sender_jid,
+             sender_name, content, timestamp, is_group
+      FROM messages
+      WHERE conversation = ?
+      ORDER BY cursor
+      LIMIT ?
+    `);
+    this.getMessagesAfterStmt = this.db.prepare(`
+      SELECT cursor, conversation, conversation_label, message_id, sender_jid,
+             sender_name, content, timestamp, is_group
+      FROM messages
+      WHERE conversation = ? AND cursor > ?
+      ORDER BY cursor
+      LIMIT ?
+    `);
+    this.getAllMessagesStmt = this.db.prepare(`
+      SELECT cursor, conversation, conversation_label, message_id, sender_jid,
+             sender_name, content, timestamp, is_group
+      FROM messages
+      ORDER BY cursor
+      LIMIT ?
+    `);
+    this.getAllMessagesAfterStmt = this.db.prepare(`
+      SELECT cursor, conversation, conversation_label, message_id, sender_jid,
+             sender_name, content, timestamp, is_group
+      FROM messages
+      WHERE cursor > ?
+      ORDER BY cursor
+      LIMIT ?
+    `);
+    this.countMessagesStmt = this.db.prepare(`SELECT COUNT(*) AS n FROM messages`);
   }
 
   wasForwarded(messageId: string): boolean {
@@ -108,6 +200,67 @@ export class ContactsDb {
     const result = this.markForwardedStmt.run(messageId, source, Date.now());
     const changes = typeof result.changes === 'bigint' ? Number(result.changes) : result.changes;
     return changes > 0;
+  }
+
+  insertMessage(rec: MessageRecord, retentionHours: number): boolean {
+    const result = this.insertMessageStmt.run(
+      rec.conversation,
+      rec.conversationLabel,
+      rec.messageId,
+      rec.senderJid,
+      rec.senderName ?? null,
+      rec.content,
+      rec.timestamp,
+      rec.isGroup ? 1 : 0,
+      Date.now(),
+    );
+    const changes = typeof result.changes === 'bigint' ? Number(result.changes) : result.changes;
+    if (changes > 0) {
+      // Opportunistic prune on successful insert; throttled to write events.
+      this.pruneMessages(retentionHours);
+      return true;
+    }
+    return false;
+  }
+
+  pruneMessages(retentionHours: number): number {
+    const cutoff = Date.now() - retentionHours * 60 * 60 * 1000;
+    const result = this.pruneMessagesStmt.run(cutoff);
+    const changes = typeof result.changes === 'bigint' ? Number(result.changes) : result.changes;
+    return changes;
+  }
+
+  getMessages(
+    conversation: string | undefined,
+    afterCursor: number | undefined,
+    limit: number,
+  ): StoredMessage[] {
+    let rows: unknown[];
+    if (conversation === undefined) {
+      // Cross-conversation poll (REQ-WA-MSGAPI-002.A1): order strictly by cursor.
+      rows = afterCursor === undefined
+        ? this.getAllMessagesStmt.all(limit)
+        : this.getAllMessagesAfterStmt.all(afterCursor, limit);
+    } else {
+      rows = afterCursor === undefined
+        ? this.getMessagesStmt.all(conversation, limit)
+        : this.getMessagesAfterStmt.all(conversation, afterCursor, limit);
+    }
+    return (rows as Array<Record<string, unknown>>).map((r) => ({
+      cursor: Number(r.cursor),
+      conversation: r.conversation as string,
+      conversationLabel: r.conversation_label as string,
+      messageId: r.message_id as string,
+      senderJid: r.sender_jid as string,
+      senderName: (r.sender_name as string | null) ?? undefined,
+      content: r.content as string,
+      timestamp: Number(r.timestamp),
+      isGroup: Number(r.is_group) === 1,
+    }));
+  }
+
+  countMessages(): number {
+    return (this.countMessagesStmt.get() as { n: number }).n;
   }
 
   upsertContacts(records: ContactRecord[]): number {
@@ -169,6 +322,14 @@ export class ContactsDb {
 
   countGroups(): number {
     return (this.countGroupsStmt.get() as { n: number }).n;
+  }
+
+  // Return every group JID whose subject matches case-insensitively
+  // (REQ-WA-MSGAPI-004): 0 → not found, 1 → resolve, ≥2 → ambiguous.
+  // @implements REQ-WA-MSGAPI-004
+  findGroupsBySubject(subject: string): string[] {
+    const rows = this.findGroupsBySubjectStmt.all(subject) as Array<{ jid: string }>;
+    return rows.map((r) => r.jid);
   }
 
   getMeta(key: string): string | undefined {
