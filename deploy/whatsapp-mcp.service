@@ -1,0 +1,33 @@
+# systemd unit for the headless API deployment (Path B in DEPLOY.md).
+# The MCP stdio side has no consumer here; the loopback HTTP API is what you use.
+#
+# Install:
+#   sudo cp deploy/whatsapp-mcp.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now whatsapp-mcp
+#   journalctl -u whatsapp-mcp -f
+# Pair once first:  WHATSAPP_CONFIG=/opt/whatsapp-mcp-server/config/config.json scripts/pair.sh
+#
+# Adjust WorkingDirectory, User, and the absolute node path for your host
+# (`which node`). Node >= 22.5 is required (built-in node:sqlite).
+
+[Unit]
+Description=WhatsApp MCP + HTTP API service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=whatsapp
+WorkingDirectory=/opt/whatsapp-mcp-server
+Environment=WHATSAPP_CONFIG=/opt/whatsapp-mcp-server/config/config.json
+ExecStart=/usr/bin/node dist/index.js
+Restart=always
+RestartSec=5
+# The API binds 127.0.0.1 only; no inbound ports are exposed off-host.
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/opt/whatsapp-mcp-server/config /opt/whatsapp-mcp-server/media /opt/whatsapp-mcp-server/logs
+
+[Install]
+WantedBy=multi-user.target

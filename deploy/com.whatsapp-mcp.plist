@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  launchd agent for macOS (Path B in DEPLOY.md) — headless API + auto-restart.
+  The MCP stdio side has no consumer here; the loopback HTTP API is what you use.
+
+  Install (per-user):
+    cp deploy/com.whatsapp-mcp.plist ~/Library/LaunchAgents/
+    launchctl load ~/Library/LaunchAgents/com.whatsapp-mcp.plist
+    launchctl start com.whatsapp-mcp
+  Logs: ~/Library/Logs/whatsapp-mcp.{out,err}.log
+  Pair once first:  scripts/pair.sh
+
+  Replace /ABS/PATH and the node path (`which node`) with your real values.
+  Node >= 22.5 required (built-in node:sqlite).
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.whatsapp-mcp</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/node</string>
+    <string>/ABS/PATH/whatsapp-mcp-server/dist/index.js</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>WHATSAPP_CONFIG</key>
+    <string>/ABS/PATH/whatsapp-mcp-server/config/config.json</string>
+  </dict>
+  <key>WorkingDirectory</key>
+  <string>/ABS/PATH/whatsapp-mcp-server</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/CHANGEME/Library/Logs/whatsapp-mcp.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/CHANGEME/Library/Logs/whatsapp-mcp.err.log</string>
+</dict>
+</plist>

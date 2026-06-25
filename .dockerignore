@@ -1,0 +1,10 @@
+node_modules
+dist
+config
+media
+logs
+.git
+.specship
+*.tsbuildinfo
+npm-debug.log
+.DS_Store
