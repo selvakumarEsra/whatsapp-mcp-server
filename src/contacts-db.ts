@@ -56,6 +56,8 @@ export class ContactsDb {
   private pruneMessagesStmt: StatementSync;
   private getMessagesStmt: StatementSync;
   private getMessagesAfterStmt: StatementSync;
+  private getAllMessagesStmt: StatementSync;
+  private getAllMessagesAfterStmt: StatementSync;
   private countMessagesStmt: StatementSync;
 
   constructor(file: string, logger: pino.Logger) {
@@ -167,6 +169,21 @@ export class ContactsDb {
       ORDER BY cursor
       LIMIT ?
     `);
+    this.getAllMessagesStmt = this.db.prepare(`
+      SELECT cursor, conversation, conversation_label, message_id, sender_jid,
+             sender_name, content, timestamp, is_group
+      FROM messages
+      ORDER BY cursor
+      LIMIT ?
+    `);
+    this.getAllMessagesAfterStmt = this.db.prepare(`
+      SELECT cursor, conversation, conversation_label, message_id, sender_jid,
+             sender_name, content, timestamp, is_group
+      FROM messages
+      WHERE cursor > ?
+      ORDER BY cursor
+      LIMIT ?
+    `);
     this.countMessagesStmt = this.db.prepare(`SELECT COUNT(*) AS n FROM messages`);
   }
 
@@ -208,10 +225,22 @@ export class ContactsDb {
     return changes;
   }
 
-  getMessages(conversation: string, afterCursor: number | undefined, limit: number): StoredMessage[] {
-    const rows = afterCursor === undefined
-      ? this.getMessagesStmt.all(conversation, limit)
-      : this.getMessagesAfterStmt.all(conversation, afterCursor, limit);
+  getMessages(
+    conversation: string | undefined,
+    afterCursor: number | undefined,
+    limit: number,
+  ): StoredMessage[] {
+    let rows: unknown[];
+    if (conversation === undefined) {
+      // Cross-conversation poll (REQ-WA-MSGAPI-002.A1): order strictly by cursor.
+      rows = afterCursor === undefined
+        ? this.getAllMessagesStmt.all(limit)
+        : this.getAllMessagesAfterStmt.all(afterCursor, limit);
+    } else {
+      rows = afterCursor === undefined
+        ? this.getMessagesStmt.all(conversation, limit)
+        : this.getMessagesAfterStmt.all(conversation, afterCursor, limit);
+    }
     return (rows as Array<Record<string, unknown>>).map((r) => ({
       cursor: Number(r.cursor),
       conversation: r.conversation as string,

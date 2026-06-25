@@ -1,4 +1,4 @@
-import { createServer, IncomingMessage, ServerResponse } from 'http';
+import { createServer, IncomingMessage, ServerResponse, Server } from 'http';
 import { writeFileSync, chmodSync } from 'fs';
 import { randomBytes } from 'crypto';
 import pino from 'pino';
@@ -37,7 +37,7 @@ function reply(res: ServerResponse, status: number, payload: object): void {
   res.end(JSON.stringify(payload));
 }
 
-export function startHttpSend(options: HttpSendOptions): void {
+export function startHttpSend(options: HttpSendOptions): Server {
   const token = randomBytes(24).toString('hex');
   writeFileSync(options.tokenFile, token, { mode: 0o600 });
   try {
@@ -81,6 +81,51 @@ export function startHttpSend(options: HttpSendOptions): void {
         return;
       }
       reply(res, 200, stats);
+      return;
+    }
+
+    if (req.method === 'GET' && req.url?.startsWith('/messages')) {
+      if (!options.contactsDb) {
+        reply(res, 404, { error: 'database not configured' });
+        return;
+      }
+      const url = new URL(req.url, 'http://localhost');
+      const afterParam = url.searchParams.get('after');
+      const limitParam = url.searchParams.get('limit');
+      // Treated as a raw JID key for now; phone/group-name resolution is REQ-WA-MSGAPI-004.
+      const conversation = url.searchParams.get('conversation') ?? undefined;
+
+      let afterCursor: number | undefined;
+      if (afterParam !== null) {
+        if (!/^\d+$/.test(afterParam)) {
+          reply(res, 400, { error: 'after must be numeric' });
+          return;
+        }
+        afterCursor = Number(afterParam);
+      }
+
+      let limit = 100;
+      if (limitParam !== null) {
+        if (!/^\d+$/.test(limitParam)) {
+          reply(res, 400, { error: 'limit must be numeric' });
+          return;
+        }
+        limit = Math.min(Number(limitParam), 500);
+      }
+
+      try {
+        const rows = options.contactsDb.getMessages(conversation, afterCursor, limit);
+        // Defence in depth: non-whitelisted messages are never persisted, but
+        // never return a conversation that is not currently whitelisted (A6).
+        const messages = rows.filter((m) => options.whitelist.has(m.conversation));
+        const nextCursor = messages.length
+          ? messages[messages.length - 1].cursor
+          : (afterCursor ?? null);
+        reply(res, 200, { messages, nextCursor });
+      } catch (err) {
+        options.logger.error({ err }, 'HTTP /messages failed');
+        reply(res, 500, { error: err instanceof Error ? err.message : String(err) });
+      }
       return;
     }
 
@@ -160,4 +205,6 @@ export function startHttpSend(options: HttpSendOptions): void {
   server.listen(options.port, '127.0.0.1', () => {
     options.logger.info({ port: options.port, tokenFile: options.tokenFile }, 'HTTP send endpoint listening');
   });
+
+  return server;
 }
