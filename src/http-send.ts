@@ -17,6 +17,7 @@ export interface HttpSendOptions {
 
 interface SendRequest {
   conversation?: string;
+  to?: string;
   text?: string;
   replyToMessageId?: string;
   imageBase64?: string;
@@ -208,13 +209,17 @@ export function startHttpSend(options: HttpSendOptions): Server {
       return;
     }
 
-    const { conversation, text, replyToMessageId, imageBase64, imageMimeType } = body;
-    if (typeof conversation !== 'string' || typeof text !== 'string') {
-      reply(res, 400, { error: 'conversation and text are required strings' });
+    const { conversation, to, text, replyToMessageId, imageBase64, imageMimeType } = body;
+    // The target may be supplied as `conversation` (raw-JID, backward-compatible)
+    // or `to` (JID/phone/group subject). `conversation` takes precedence when both
+    // are present, keeping raw-JID callers unaffected (REQ-WA-MSGAPI-003).
+    const target = typeof conversation === 'string' ? conversation : to;
+    if (typeof target !== 'string' || typeof text !== 'string') {
+      reply(res, 400, { error: 'a target (conversation or to) and text are required strings' });
       return;
     }
     // Resolve phone/subject/JID to a JID (REQ-WA-MSGAPI-004), then whitelist it.
-    const jid = resolveOrReply(res, conversation, options.contactsDb);
+    const jid = resolveOrReply(res, target, options.contactsDb);
     if (jid === null) return;
     if (!options.whitelist.has(jid)) {
       reply(res, 403, { error: `conversation ${jid} is not whitelisted` });

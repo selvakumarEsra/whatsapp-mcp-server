@@ -382,3 +382,139 @@ test('POST /send returns 403 when the resolved JID is not whitelisted', async ()
     await h.close();
   }
 });
+
+// REQ-WA-MSGAPI-003: POST /send accepts the target via the `to` field
+// (JID/phone/group subject) in addition to the legacy `conversation` field.
+
+test('POST /send routes a `to` phone number to its resolved s.whatsapp.net JID', async () => {
+  const sent: string[] = [];
+  const phoneJid = '15551234567@s.whatsapp.net';
+  const h = await startHarness({
+    client: recordingClient(sent),
+    whitelist: [phoneJid],
+  });
+  try {
+    const { status, body } = await post(h, '/send', { to: '15551234567', text: 'hi' });
+    assert.equal(status, 200);
+    assert.equal(body.status, 'sent');
+    assert.deepEqual(sent, [phoneJid]);
+  } finally {
+    await h.close();
+  }
+});
+
+test('POST /send resolves a `to` group subject to its JID before sending', async () => {
+  const sent: string[] = [];
+  const h = await startHarness({
+    client: recordingClient(sent),
+    whitelist: [GROUP_JID],
+    seed: (db) => db.upsertGroups([{ jid: GROUP_JID, subject: 'Team Chat' }]),
+  });
+  try {
+    const { status, body } = await post(h, '/send', { to: 'Team Chat', text: 'hi' });
+    assert.equal(status, 200);
+    assert.equal(body.status, 'sent');
+    assert.deepEqual(sent, [GROUP_JID]);
+  } finally {
+    await h.close();
+  }
+});
+
+test('POST /send returns 409 for an ambiguous `to` subject and sends nothing', async () => {
+  const sent: string[] = [];
+  const h = await startHarness({
+    client: recordingClient(sent),
+    whitelist: ['g1@g.us', 'g2@g.us'],
+    seed: (db) =>
+      db.upsertGroups([
+        { jid: 'g1@g.us', subject: 'Lunch' },
+        { jid: 'g2@g.us', subject: 'Lunch' },
+      ]),
+  });
+  try {
+    const { status, body } = await post(h, '/send', { to: 'Lunch', text: 'hi' });
+    assert.equal(status, 409);
+    assert.deepEqual(body.candidates, ['g1@g.us', 'g2@g.us']);
+    assert.deepEqual(sent, [], 'nothing is sent for an ambiguous subject');
+  } finally {
+    await h.close();
+  }
+});
+
+test('POST /send returns 404 for an unknown `to` subject and sends nothing', async () => {
+  const sent: string[] = [];
+  const h = await startHarness({ client: recordingClient(sent) });
+  try {
+    const { status, body } = await post(h, '/send', { to: 'No Such Group', text: 'hi' });
+    assert.equal(status, 404);
+    assert.match(body.error!, /not found/);
+    assert.deepEqual(sent, [], 'nothing is sent when resolution fails');
+  } finally {
+    await h.close();
+  }
+});
+
+test('POST /send accepts a raw JID in `to` (parity with conversation)', async () => {
+  const sent: string[] = [];
+  const h = await startHarness({ client: recordingClient(sent), whitelist: [WL_A] });
+  try {
+    const { status, body } = await post(h, '/send', { to: WL_A, text: 'hi' });
+    assert.equal(status, 200);
+    assert.equal(body.status, 'sent');
+    assert.deepEqual(sent, [WL_A]);
+  } finally {
+    await h.close();
+  }
+});
+
+test('POST /send returns 403 when a `to` target resolves to a non-whitelisted JID', async () => {
+  const sent: string[] = [];
+  const h = await startHarness({ client: recordingClient(sent), whitelist: [WL_A] });
+  try {
+    const { status, body } = await post(h, '/send', { to: WL_B, text: 'hi' });
+    assert.equal(status, 403);
+    assert.match(body.error!, /not whitelisted/);
+    assert.deepEqual(sent, [], 'nothing is sent for a non-whitelisted JID');
+  } finally {
+    await h.close();
+  }
+});
+
+test('POST /send prefers `conversation` over `to` when both are supplied', async () => {
+  const sent: string[] = [];
+  const h = await startHarness({ client: recordingClient(sent), whitelist: [WL_A] });
+  try {
+    // conversation resolves to a whitelisted JID; `to` would resolve elsewhere.
+    const { status } = await post(h, '/send', { conversation: WL_A, to: WL_B, text: 'hi' });
+    assert.equal(status, 200);
+    assert.deepEqual(sent, [WL_A], 'conversation wins for backward-compat');
+  } finally {
+    await h.close();
+  }
+});
+
+test('POST /send returns 400 when neither conversation nor to is present', async () => {
+  const sent: string[] = [];
+  const h = await startHarness({ client: recordingClient(sent) });
+  try {
+    const { status, body } = await post(h, '/send', { text: 'hi' });
+    assert.equal(status, 400);
+    assert.match(body.error!, /conversation or to/);
+    assert.deepEqual(sent, []);
+  } finally {
+    await h.close();
+  }
+});
+
+test('POST /send returns 400 when `to` is present but text is missing', async () => {
+  const sent: string[] = [];
+  const h = await startHarness({ client: recordingClient(sent), whitelist: [WL_A] });
+  try {
+    const { status, body } = await post(h, '/send', { to: WL_A });
+    assert.equal(status, 400);
+    assert.match(body.error!, /text/);
+    assert.deepEqual(sent, []);
+  } finally {
+    await h.close();
+  }
+});
