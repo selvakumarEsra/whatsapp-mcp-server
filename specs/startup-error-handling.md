@@ -34,7 +34,7 @@ Scope is limited to obtaining and parsing the config (availability + JSON
 validity). Semantic validation of individual fields is a non-goal (below).
 
 implementations:
-  - src/index.ts:main
+  - src/index.ts:failStartup
   - src/config.ts:loadConfig
 
 ## Acceptance
