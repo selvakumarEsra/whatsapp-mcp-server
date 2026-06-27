@@ -25,3 +25,23 @@ services:
       - ./logs:/app/logs
     environment:
       WHATSAPP_CONFIG: /app/config/config.json
+
+  # Public API gateway. It proxies to the WhatsApp server's loopback bridge, so
+  # it must share that container's network namespace (127.0.0.1 is per-namespace
+  # in Docker) — hence `network_mode: service:whatsapp`. With that, both the
+  # bridge (127.0.0.1:8788) and the gateway (127.0.0.1:8789) live in one
+  # namespace. TLS/public exposure is handled by a fronting proxy (Caddy) that
+  # also joins this namespace, or — simpler — by deploying on a VM with systemd
+  # (see DEPLOY.md; the VM path is the recommended public deployment).
+  gateway:
+    image: whatsapp-mcp:latest
+    restart: unless-stopped
+    command: ["node", "dist/gateway.js"]
+    network_mode: "service:whatsapp"
+    depends_on:
+      - whatsapp
+    volumes:
+      - ./config:/app/config
+      - ./logs:/app/logs
+    environment:
+      WHATSAPP_CONFIG: /app/config/config.json

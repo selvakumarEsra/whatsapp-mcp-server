@@ -1,0 +1,31 @@
+# TLS termination + public entrypoint for the API gateway.
+#
+# Caddy gets automatic HTTPS (Let's Encrypt) for a real domain, terminates TLS,
+# optionally restricts source IPs, and reverse-proxies to the gateway, which
+# listens on 127.0.0.1 and does API-key auth + rate limiting. The WhatsApp
+# server itself is never exposed (stays on 127.0.0.1, behind the gateway).
+#
+# Replace api.example.com with your domain (A record → this host).
+# Install: put this at /etc/caddy/Caddyfile, then `systemctl reload caddy`.
+
+api.example.com {
+	encode gzip
+
+	# Optional but recommended: only allow your app's egress IPs to even reach
+	# the gateway. Delete this block to accept any source (API key still required).
+	@blocked not remote_ip 203.0.113.10 203.0.113.11
+	respond @blocked "forbidden" 403
+
+	# Forward to the gateway (REQ-WA-GW-*). The gateway enforces X-API-Key,
+	# per-key rate limits, the route allowlist, and injects the loopback token.
+	reverse_proxy 127.0.0.1:8789
+
+	# Cap request bodies at the edge as defense-in-depth (the gateway also caps).
+	request_body {
+		max_size 1MB
+	}
+
+	log {
+		output file /var/log/caddy/whatsapp-gateway.access.log
+	}
+}

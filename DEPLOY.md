@@ -106,10 +106,48 @@ ssh -L 8788:127.0.0.1:8788 user@host    # then curl 127.0.0.1:8788 locally
 
 For Docker, host access requires `--network host` (Linux) or `docker compose exec` (any OS) — see `docker-compose.yml`.
 
+## 6. Going public — the API gateway
+
+To let an external app reach the API over the internet, **do not expose the WhatsApp
+server**. Put the **gateway** (`WA-GATEWAY-DOC`) in front of it and TLS-terminate with Caddy:
+
+```
+Internet ──HTTPS:443──▶ Caddy ──127.0.0.1:8789──▶ gateway ──127.0.0.1:8788──▶ whatsapp-mcp
+                        (TLS, IP allowlist)        (X-API-Key, rate limit,      (loopback,
+                                                    body cap, route allowlist,    unchanged)
+                                                    injects loopback token)
+```
+
+The gateway is a **separate process** (`dist/gateway.js`) reading the `gateway` block in your config. It authenticates callers with per-client **API keys** (`X-API-Key` header), rate-limits per key, caps body size, proxies only `POST /send`, `GET /messages`, `GET /groups` (admin/dedup/db routes are hard-blocked), and injects the loopback bearer token (auto-reloading it when the server rotates it).
+
+### Recommended: VM + systemd + Caddy
+1. Add a `gateway` block to `config/config.json` (see `config.example.json`) — generate a long random `apiKeys[].key`.
+2. Run both services: `whatsapp-mcp.service` (server) **and** `whatsapp-gateway.service` (gateway).
+3. Install Caddy, point `deploy/Caddyfile` at your domain, open only `:443` in the cloud firewall/security group.
+4. Your app calls `https://api.example.com/send` with header `X-API-Key: <key>`.
+
+```bash
+curl -s -XPOST https://api.example.com/send \
+  -H "X-API-Key: <your-key>" -H 'content-type: application/json' \
+  -d '{"to":"Alice","text":"hello"}'
+```
+
+> Docker alternative: `docker compose up -d` brings up the gateway sharing the server's network namespace; add Caddy in front. The VM path is simpler — see the comments in `docker-compose.yml`.
+
+### Security model (read before exposing)
+- **Recipients must be whitelisted.** `/send` still enforces `conversations`; the gateway returns the upstream `403` for anyone not whitelisted. It is **not** a broadcast tool.
+- **WhatsApp ToS / ban risk.** This uses unofficial Baileys. Programmatic messaging to a non-opt-in audience can get the number **banned**. For real audience messaging, use the official **WhatsApp Business Cloud API**. Keep this to opt-in recipients.
+- **Protect the keys and host.** API keys live in the config file; restrict who can read `config/`. The loopback token and `contacts.db` (message bodies) are sensitive too.
+- **Lock the firewall** to `:443` only; keep the gateway and server on `127.0.0.1`.
+- **Rate limits** are per-process/in-memory — fine for a single instance; a multi-instance deploy needs shared limiting.
+
 ## Files in this scaffold
 
-- `config.example.json` — config template (copy to `config/config.json`).
+- `config.example.json` — config template (copy to `config/config.json`); includes the `gateway` block.
 - `scripts/run.sh`, `scripts/pair.sh` — launch and one-time pairing helpers.
-- `deploy/whatsapp-mcp.service` — Linux systemd unit (Path B).
+- `scripts/run-gateway.sh` — launch the public API gateway.
+- `deploy/whatsapp-mcp.service` — Linux systemd unit, WhatsApp server (Path B).
+- `deploy/whatsapp-gateway.service` — Linux systemd unit, public API gateway.
+- `deploy/Caddyfile` — TLS + public entrypoint forwarding to the gateway.
 - `deploy/com.whatsapp-mcp.plist` — macOS launchd agent (Path B).
-- `Dockerfile`, `.dockerignore`, `docker-compose.yml` — containerized Path B.
+- `Dockerfile`, `.dockerignore`, `docker-compose.yml` — containerized Path B (+ gateway service).

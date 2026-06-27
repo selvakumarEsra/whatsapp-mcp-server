@@ -1,0 +1,36 @@
+# systemd unit for the public API gateway (runs alongside whatsapp-mcp.service).
+# The gateway binds 127.0.0.1:<gateway.port> and is exposed publicly only via the
+# fronting Caddy reverse proxy (deploy/Caddyfile). It proxies to the loopback
+# WhatsApp HTTP bridge; both processes share the same host and config.
+#
+# Install:
+#   sudo cp deploy/whatsapp-gateway.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now whatsapp-gateway
+#   journalctl -u whatsapp-gateway -f
+#
+# Requires whatsapp-mcp.service running (the gateway proxies to its loopback API)
+# and a `gateway` block in the config. Node >= 22.5.
+
+[Unit]
+Description=WhatsApp public API gateway
+After=network-online.target whatsapp-mcp.service
+Wants=network-online.target
+# Not a hard dependency — the gateway recovers from the upstream restarting
+# (it reloads the rotated token on a 401).
+
+[Service]
+Type=simple
+User=whatsapp
+WorkingDirectory=/opt/whatsapp-mcp-server
+Environment=WHATSAPP_CONFIG=/opt/whatsapp-mcp-server/config/config.json
+ExecStart=/usr/bin/node dist/gateway.js
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadOnlyPaths=/opt/whatsapp-mcp-server/config
+ReadWritePaths=/opt/whatsapp-mcp-server/logs
+
+[Install]
+WantedBy=multi-user.target
