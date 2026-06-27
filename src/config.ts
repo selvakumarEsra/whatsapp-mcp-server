@@ -27,6 +27,33 @@ export interface DatabaseConfig {
   messageRetentionHours?: number;
 }
 
+// REQ-WA-GW-001: a single client credential for the public gateway. `key` is the
+// secret presented in the `X-API-Key` header; `label` identifies it in logs;
+// `ratePerMinute` optionally overrides gateway.defaultRatePerMinute for this key.
+export interface GatewayApiKey {
+  key: string;
+  label: string;
+  ratePerMinute?: number;
+}
+
+// REQ-WA-GW-004: the upstream WhatsApp HTTP bridge the gateway proxies to. Host
+// is implicitly 127.0.0.1 (the bridge never binds elsewhere); `tokenFile` is the
+// loopback bearer-token file the bridge writes (HttpSendConfig.tokenFile).
+export interface GatewayUpstream {
+  port: number;
+  tokenFile: string;
+}
+
+// REQ-WA-GW-006: configuration for the standalone public gateway process.
+export interface GatewayConfig {
+  host?: string;
+  port: number;
+  apiKeys: GatewayApiKey[];
+  defaultRatePerMinute?: number;
+  maxBodyBytes?: number;
+  upstream: GatewayUpstream;
+}
+
 export interface AppConfig {
   conversations: Record<string, WhitelistEntry>;
   authDir: string;
@@ -35,6 +62,7 @@ export interface AppConfig {
   contacts?: Record<string, string>;
   http?: HttpSendConfig;
   database?: DatabaseConfig;
+  gateway?: GatewayConfig;
 }
 
 // REQ-WA-MSGAPI-005: this is the sole entry point for the conversations
