@@ -132,7 +132,20 @@ curl -s -XPOST https://api.example.com/send \
   -d '{"to":"Alice","text":"hello"}'
 ```
 
-> Docker alternative: `docker compose up -d` brings up the gateway sharing the server's network namespace; add Caddy in front. The VM path is simpler — see the comments in `docker-compose.yml`.
+### Docker: both services + persistent login
+
+`docker compose up -d` runs **both** containers — the WhatsApp server and the gateway (which shares the server's network namespace to reach the loopback bridge; the gateway only starts once the server is `healthy`).
+
+The WhatsApp session persists automatically: credentials live in `config.authDir` (`./config/auth`), which is bind-mounted to the host — so they survive `docker compose down`, rebuilds, and recreation. **You pair once.** First-run pairing:
+
+```bash
+docker compose up -d whatsapp
+cat config/whatsapp.log.qrcode.txt      # scan in WhatsApp > Linked Devices
+docker compose logs -f whatsapp         # wait for "connected"
+docker compose up -d                    # bring up the gateway too
+```
+
+To reach the gateway, front it with Caddy (public/TLS) or, for direct local access, set `"gateway.host": "0.0.0.0"` and uncomment the `ports` line on the `whatsapp` service. The VM + systemd path is still simplest for a public deploy — full notes are in `docker-compose.yml`.
 
 ### Security model (read before exposing)
 - **Recipients must be whitelisted.** `/send` still enforces `conversations`; the gateway returns the upstream `403` for anyone not whitelisted. It is **not** a broadcast tool.
