@@ -24,5 +24,18 @@
     "file": "./config/contacts.db",
     "groupSyncIntervalHours": 24,
     "messageRetentionHours": 168
+  },
+  "gateway": {
+    "host": "127.0.0.1",
+    "port": 8789,
+    "defaultRatePerMinute": 60,
+    "maxBodyBytes": 1048576,
+    "upstream": {
+      "port": 8788,
+      "tokenFile": "./config/http-token"
+    },
+    "apiKeys": [
+      { "key": "CHANGE_ME_generate_a_long_random_string", "label": "my-app", "ratePerMinute": 120 }
+    ]
   }
 }
