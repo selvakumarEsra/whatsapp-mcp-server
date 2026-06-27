@@ -1,45 +1,62 @@
-# Containerized headless API deployment.
+# Runs BOTH services in containers: the WhatsApp server and the public API gateway.
 #
-# IMPORTANT: the HTTP API binds 127.0.0.1 inside the container (a hard invariant,
-# REQ-WA-HTTP-001). That means a host-published port (`ports:`) will NOT reach it.
-# Two ways to actually use the API:
-#   1. Linux: uncomment `network_mode: host` so the container's loopback IS the
-#      host loopback — then curl http://127.0.0.1:8788 from the host works.
-#   2. Any OS: `docker compose exec whatsapp sh -c 'curl ... 127.0.0.1:8788 ...'`
-#      (run the client inside the container).
+# WhatsApp session persistence
+# ----------------------------
+# The linked-device credentials live in `config.authDir` (./config/auth in the
+# example config). Because ./config is bind-mounted into the container, the
+# session is stored on the HOST filesystem and survives `docker compose down`,
+# image rebuilds, and recreation — so you pair ONCE. Do not delete ./config/auth.
 #
-# First-run pairing (interactive):
-#   docker compose run --rm whatsapp node dist/index.js
-#   then read the QR:  cat config/whatsapp.log.qrcode.txt  (host-side, via the volume)
-#   adjust logging.file in config so the qr lands under ./config if you prefer.
+# First-run pairing (once):
+#   docker compose up -d whatsapp
+#   cat config/whatsapp.log.qrcode.txt        # scan in WhatsApp > Linked Devices
+#   # wait for "connected" in `docker compose logs -f whatsapp`, then start the rest:
+#   docker compose up -d
+#
+# Reaching the gateway
+# --------------------
+# The gateway binds `gateway.host` (default 127.0.0.1) inside the WhatsApp
+# container's network namespace. To expose it, EITHER:
+#   - front it with Caddy/TLS (recommended for public — see deploy/Caddyfile), OR
+#   - for direct/local access set "gateway.host": "0.0.0.0" in config and
+#     uncomment the `ports` line on the whatsapp service below (the namespace
+#     owner publishes ports for the gateway). Mind: that skips TLS.
 
 services:
   whatsapp:
     build: .
     image: whatsapp-mcp:latest
     restart: unless-stopped
-    # network_mode: host        # <-- Linux only; enables host access to the loopback API
     volumes:
-      - ./config:/app/config
+      - ./config:/app/config   # holds auth/ (the WhatsApp session), http-token, contacts.db
       - ./media:/app/media
       - ./logs:/app/logs
     environment:
       WHATSAPP_CONFIG: /app/config/config.json
+    # Publishes the gateway port too, since the gateway shares this namespace.
+    # Uncomment + set gateway.host=0.0.0.0 for direct host access (no TLS).
+    # ports:
+    #   - "8789:8789"
+    # Healthy once the loopback HTTP bridge is listening (match config.http.port).
+    healthcheck:
+      test: ["CMD", "node", "-e", "const s=require('net').connect(8788,'127.0.0.1');s.on('connect',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
 
   # Public API gateway. It proxies to the WhatsApp server's loopback bridge, so
   # it must share that container's network namespace (127.0.0.1 is per-namespace
-  # in Docker) — hence `network_mode: service:whatsapp`. With that, both the
-  # bridge (127.0.0.1:8788) and the gateway (127.0.0.1:8789) live in one
-  # namespace. TLS/public exposure is handled by a fronting proxy (Caddy) that
-  # also joins this namespace, or — simpler — by deploying on a VM with systemd
-  # (see DEPLOY.md; the VM path is the recommended public deployment).
+  # in Docker) — hence `network_mode: service:whatsapp`. Both the bridge
+  # (127.0.0.1:8788) and the gateway (127.0.0.1:8789) then live in one namespace.
   gateway:
     image: whatsapp-mcp:latest
     restart: unless-stopped
     command: ["node", "dist/gateway.js"]
     network_mode: "service:whatsapp"
     depends_on:
-      - whatsapp
+      whatsapp:
+        condition: service_healthy
     volumes:
       - ./config:/app/config
       - ./logs:/app/logs
